@@ -2,7 +2,7 @@
 
 # Flysystem adapter for Microsoft OneDrive
 This package contains a Flysystem OneDrive adapter, which makes use of the Microsoft Graph API.
-The adapter is ready for the latest Laravel 12.x version.
+The adapter is ready for the latest Laravel 13.x version. For previous Laravel versions, please look at previous tags/releases.
 
 You can use this package to access files stored in onedrive or sharepoint folders from your PHP or Laravel web applications.
 
@@ -28,13 +28,17 @@ composer require justus/flysystem-onedrive
 example for 'personal' OneDrive
 ```dotenv
 ONEDRIVE_ROOT=me
-ONEDRIVE_ACCESS_TOKEN=fd6s7a98...
+ONEDRIVE_TENANT_ID=your-tenant-id
+ONEDRIVE_CLIENT_ID=your-client-id
+ONEDRIVE_CLIENT_SECRET=your-client-secret
 ONEDRIVE_DIR_TYPE=drives
 ```
 example for 'group shared' OneDrive
 ```dotenv
 ONEDRIVE_ROOT="{group_id}/drive"
-ONEDRIVE_ACCESS_TOKEN=fd6s7a98...
+ONEDRIVE_TENANT_ID=your-tenant-id
+ONEDRIVE_CLIENT_ID=your-client-id
+ONEDRIVE_CLIENT_SECRET=your-client-secret
 ONEDRIVE_DIR_TYPE=groups
 ```
 
@@ -45,7 +49,9 @@ ONEDRIVE_DIR_TYPE=groups
 'onedrive' => [
     'driver' => 'onedrive',
     'root' => env('ONEDRIVE_ROOT'),
-    'access_token' => env('ONEDRIVE_ACCESS_TOKEN'), //optional if demanded
+    'tenantId' => env('ONEDRIVE_TENANT_ID'),
+    'clientId' => env('ONEDRIVE_CLIENT_ID'),
+    'clientSecret' => env('ONEDRIVE_CLIENT_SECRET'),
     'directory_type' => env('ONEDRIVE_DIR_TYPE')
 ],
 ```
@@ -61,18 +67,20 @@ ONEDRIVE_DIR_TYPE=groups
 ```
 
 There are two established approaches of using the package
-- On demand: Recommended if you use a dynamic graph access token. (usage e. g. session('graph_access_token'))
+- On demand: Recommended if you want to dynamically configure the disk at runtime
 ```php
 $disk = Storage::build([
     'driver' => config('filesystems.disks.onedrive.driver'),
     'root' => config('filesystems.disks.onedrive.root'),
     'directory_type' => config('filesystems.disks.onedrive.directory_type'),
-    'access_token' => session('graph_access_token')
+    'tenantId' => 'your-tenant-id',
+    'clientId' => 'your-client-id',
+    'clientSecret' => 'your-client-secret',
 ]);
 
 $disk->makeDirectory('test');
 ```
-- Default with Storage Facade: Recommended if you use a static graph access token.
+- Default with Storage Facade: Recommended if you use static credentials.
 ```php
 Storage::disk('onedrive')->makeDirectory('test');
 ```
@@ -83,12 +91,16 @@ $options = [
 
 ];
 
-$graph = new Graph();
-$graph->setAccessToken('fd6s7a98...');
+$tokenRequestContext = new \Microsoft\Kiota\Authentication\Oauth\ClientCredentialContext(
+    'tenantId',
+    'clientId',
+    'clientSecret'
+);
+$graphServiceClient = new \Microsoft\Graph\GraphServiceClient($tokenRequestContext);
 
-$adapter = new OneDriveAdapter($graph, 'root/path', $options);
+$adapter = new OneDriveAdapter($graphServiceClient, 'root/path', $options);
 
-$filesystem = new Filesystem($adapter);
+$filesystem = new League\Flysystem\Filesystem($adapter);
 
 $filesystem->createDirectory('test');
 ```

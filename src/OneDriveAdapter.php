@@ -5,38 +5,32 @@ namespace Justus\FlysystemOneDrive;
 use Exception;
 use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Psr7\StreamWrapper;
+use GuzzleHttp\Psr7\Utils;
 use Illuminate\Support\Facades\Http;
 use League\Flysystem\Config;
-use League\Flysystem\FileAttributes;
 use League\Flysystem\DirectoryAttributes;
+use League\Flysystem\FileAttributes;
 use League\Flysystem\FilesystemAdapter;
 use League\Flysystem\StorageAttributes;
 use League\Flysystem\UnableToReadFile;
 use League\Flysystem\UnableToRetrieveMetadata;
 use League\Flysystem\UnableToSetVisibility;
-use Microsoft\Graph\Exception\GraphException;
-use Microsoft\Graph\Graph;
-use Microsoft\Graph\Http\GraphResponse;
-use Microsoft\Graph\Model\Directory;
-use Microsoft\Graph\Model\DriveItem;
-use Microsoft\Graph\Model\File;
-use Microsoft\Graph\Model\UploadSession;
-use stdClass;
-use GuzzleHttp\Psr7\Utils;
+use Microsoft\Graph\Generated\Models\DriveItem;
+use Microsoft\Graph\Generated\Models\UploadSession;
+use Microsoft\Graph\GraphServiceClient;
 
 class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapter
 {
-    protected Graph $graph;
-    protected string $drive;
-    protected array $options = [];
 
     /**
      * @throws Exception
      */
-    public function __construct(Graph $graph, string $drive, array $options = [])
+    public function __construct(
+        protected GraphServiceClient $graph,
+        protected string             $drive,
+        protected array              $options = []
+    )
     {
-        $this->graph = $graph;
-        $this->drive = $drive;
 
         $default_options = [
             'request_timeout' => 90,
@@ -65,7 +59,6 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
     }
 
     /**
-     * @throws GraphException
      * @throws GuzzleException
      */
     protected function getDriveItemUrl(string $path): string
@@ -118,7 +111,7 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
     /**
      * @throws Exception|GuzzleException
      */
-    public function write(string $path, string $contents, Config $config = null): void
+    public function write(string $path, string $contents, Config $config): void
     {
         if (strlen($contents) > 4194304) {
             $stream = fopen('php://temp', 'r+');
@@ -134,16 +127,10 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
 
         $file_name = basename($path);
         $parentItem = $this->getUrlToPath(dirname($path));
-        $this->graph
-            ->createRequest(
-                'PUT',
-                $this->getDriveItemUrl($parentItem) . ":/$file_name:/content"
-            )
-            ->addHeaders([
-                'Content-Type' => 'text/plain',
-            ])
-            ->attachBody($contents)
-            ->execute();
+        $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim($this->getDriveItemUrl($parentItem) . ":/$file_name:/content", '/');
+        $builder = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\Content\ContentRequestBuilder($url, $this->graph->getRequestAdapter());
+        $stream = \GuzzleHttp\Psr7\Utils::streamFor($contents);
+        $builder->put($stream)->wait();
     }
 
     private function getUploadSessionUrl(string $path): string
@@ -152,19 +139,28 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
     }
 
     /**
-     * @throws GraphException
+     * @throws Exception
      * @throws GuzzleException
      */
     public function createUploadSession($path): UploadSession
     {
-        return $this->graph->createRequest('POST', $this->getUploadSessionUrl($path))->setReturnType(UploadSession::class)->execute();
+        return (
+        function () use ($path) {
+            $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim($this->getUploadSessionUrl($path), '/');
+            $builder = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\CreateUploadSession\CreateUploadSessionRequestBuilder($url, $this->graph->getRequestAdapter());
+            $body = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\CreateUploadSession\CreateUploadSessionPostRequestBody();
+            $item = new \Microsoft\Graph\Generated\Models\DriveItemUploadableProperties();
+            $body->setItem($item);
+            return $builder->post($body)->wait();
+        }
+        )();
     }
 
     /**
      * @param $contents
      * @throws Exception|GuzzleException
      */
-    public function writeStream(string $path, $contents, Config $config = null): void
+    public function writeStream(string $path, $contents, Config $config): void
     {
         $path = trim($path, '/');
         $this->ensureValidPath($path);
@@ -183,7 +179,7 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
     }
 
     /**
-     * @throws GraphException
+     * @throws Exception
      * @throws Exception
      */
     private function writeChunk(Http $http, string $upload_url, int $file_size, string $chunk, int $first_byte, int $retries = 0): void
@@ -195,7 +191,7 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
         ];
 
         $response = $http::withHeaders($headers)
-            ->withBody($chunk,'application/octet-stream')
+            ->withBody($chunk, 'application/octet-stream')
             ->timeout($this->options['request_timeout'])
             ->put($upload_url);
 
@@ -222,15 +218,6 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
             }
 
             if (in_array($response->status(), [200, 201])) {
-                $response = new GraphResponse(
-                    $this->graph->createRequest('', ''),
-                    $response->body(),
-                    $response->status(),
-                    $response->headers()
-                );
-
-                $response->getResponseAsObject(DriveItem::class);
-
                 return;
             }
 
@@ -279,7 +266,7 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
             if ($driveItem->getFile() == null) {
                 throw new UnableToReadFile("Drive item at $path is not a file");
             }
-            $download_url = $driveItem->getProperties()['@microsoft.graph.downloadUrl'];
+            $download_url = $driveItem->getAdditionalData()['@microsoft.graph.downloadUrl'];
 
             $response = Http::get(
                 $download_url
@@ -300,13 +287,9 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
         try {
             $path = $this->getUrlToPath($path);
 
-            $this->graph
-                ->createRequest(
-                    'DELETE',
-                    $this->getDriveItemUrl($path)
-                )
-                ->execute()
-                ->getBody();
+            $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim($this->getDriveItemUrl($path), '/');
+            $builder = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\DriveItemItemRequestBuilder($url, $this->graph->getRequestAdapter());
+            $builder->delete()->wait();
         } catch (Exception $e) {
             throw new Exception($e);
         }
@@ -329,7 +312,7 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
      * @throws GuzzleException
      * @throws Exception
      */
-    public function createDirectory(string $path, ?Config $config = null): void
+    public function createDirectory(string $path, Config $config): void
     {
         try {
             $newDirPathArray = explode('/', $path);
@@ -338,17 +321,12 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
                 ? $this->getUrlToPath(implode('/', $newDirPathArray))
                 : $this->getDriveRootUrl();
 
-            $this->graph
-                ->createRequest(
-                    'POST',
-                    $this->getDriveItemUrl($parentItem) . '/children'
-                )
-                ->attachBody([
-                    'name' => $newDirName,
-                    'folder' => new stdClass(),
-                ])
-                ->setReturnType(DriveItem::class)
-                ->execute();
+            $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim($this->getDriveItemUrl($parentItem) . '/children', '/');
+            $builder = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\Children\ChildrenRequestBuilder($url, $this->graph->getRequestAdapter());
+            $item = new DriveItem();
+            $item->setName($newDirName);
+            $item->setFolder(new \Microsoft\Graph\Generated\Models\Folder());
+            $builder->post($item)->wait();
         } catch (Exception $e) {
             throw new Exception($e);
         }
@@ -386,8 +364,7 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
                     ? $item->getFile()->getMimeType()
                     : null,
             ]);
-        }
-        catch (Exception $e) {
+        } catch (Exception $e) {
             throw new Exception($e);
         }
     }
@@ -406,8 +383,7 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
                     ->getLastModifiedDateTime()
                     ->getTimestamp(),
             ]);
-        }
-        catch (Exception $e) {
+        } catch (Exception $e) {
             throw new Exception($e);
         }
     }
@@ -424,8 +400,7 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
                     $this->getUrlToPath($path)
                 )->getSize(),
             ]);
-        }
-        catch (Exception $e) {
+        } catch (Exception $e) {
             throw new Exception($e);
         }
     }
@@ -442,20 +417,24 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
 
             /** @var DriveItem[] $items */
             $items = [];
-            $request = $this->graph
-                ->createCollectionRequest('GET', $path)
-                ->setReturnType(DriveItem::class);
-            while (!$request->isEnd()) {
-                $items = array_merge($items, $request->getPage());
+            $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim($path, '/');
+            $builder = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\Children\ChildrenRequestBuilder($url, $this->graph->getRequestAdapter());
+            $response = $builder->get()->wait();
+            if ($response && $response->getValue()) {
+                $pageIterator = new \Microsoft\Graph\Core\Tasks\PageIterator($response, $this->graph->getRequestAdapter());
+                $pageIterator->iterate(function (DriveItem $item) use (&$items) {
+                    $items[] = $item;
+                    return true;
+                });
             }
             if ($deep) {
-                $folders = array_filter($items, fn ($item) => $item->getFolder() !== null);
+                $folders = array_filter($items, fn($item) => $item->getFolder() !== null);
                 while (count($folders)) {
                     $folder = array_pop($folders);
                     $folder_path = $folder->getParentReference()->getPath() . DIRECTORY_SEPARATOR . $folder->getName();
                     $children = $this->getChildren($folder_path);
                     $items = array_merge($items, $children);
-                    $folders = array_merge($folders, array_filter($children, fn ($child) => $child->getFolder() !== null));
+                    $folders = array_merge($folders, array_filter($children, fn($child) => $child->getFolder() !== null));
                 }
             }
 
@@ -491,18 +470,21 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
 
     /**
      * @throws GuzzleException
-     * @throws GraphException
+     * @throws Exception
      */
     private function getChildren($directory): array
     {
         $path = $directory . ':/children';
-        $request = $this->graph
-            ->createCollectionRequest('GET', $path)
-            ->setReturnType(DriveItem::class);
-        /** @var DriveItem[] $items */
+        $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim($path, '/');
+        $builder = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\Children\ChildrenRequestBuilder($url, $this->graph->getRequestAdapter());
+        $response = $builder->get()->wait();
         $items = [];
-        while (!$request->isEnd()) {
-            $items = array_merge($items, $request->getPage());
+        if ($response && $response->getValue()) {
+            $pageIterator = new \Microsoft\Graph\Core\Tasks\PageIterator($response, $this->graph->getRequestAdapter());
+            $pageIterator->iterate(function (DriveItem $item) use (&$items) {
+                $items[] = $item;
+                return true;
+            });
         }
 
         return $items;
@@ -511,7 +493,7 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
     /**
      * @throws Exception
      */
-    public function move(string $source, string $destination, Config $config = null): void
+    public function move(string $source, string $destination, Config $config): void
     {
         try {
             $destination = trim($destination, '/');
@@ -524,20 +506,15 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
                 ? $this->getUrlToPath(implode('/', $newFilePathArray))
                 : $this->getDriveRootUrl();
 
-            $this->graph
-                ->createRequest(
-                    'PATCH',
-                    $this->getDriveItemUrl($source)
-                )
-                ->attachBody([
-                    'parentReference' => [
-                        'driveId' => $this->getDrive()['id'],
-                        'id' => $this->getFile($newPath)->getId(),
-                    ],
-                    'name' => $newFileName,
-                ])
-                ->execute()
-                ->getBody();
+            $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim($this->getDriveItemUrl($source), '/');
+            $builder = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\DriveItemItemRequestBuilder($url, $this->graph->getRequestAdapter());
+            $body = new DriveItem();
+            $parentRef = new \Microsoft\Graph\Generated\Models\ItemReference();
+            $parentRef->setDriveId($this->getDrive()->getId());
+            $parentRef->setId($this->getDriveItem($newPath)->getId());
+            $body->setParentReference($parentRef);
+            $body->setName($newFileName);
+            $builder->patch($body)->wait();
         } catch (Exception|GuzzleException $e) {
             throw new Exception($e);
         }
@@ -546,7 +523,7 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
     /**
      * @throws Exception
      */
-    public function copy(string $source, string $destination, Config $config = null): void
+    public function copy(string $source, string $destination, Config $config): void
     {
         try {
             $destination = trim($destination, '/');
@@ -560,20 +537,15 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
                 ? $this->getUrlToPath(implode('/', $newFilePathArray))
                 : $this->getDriveRootUrl();
 
-            $this->graph
-                ->createRequest(
-                    'POST',
-                    $this->getDriveItemUrl($source) . '/copy'
-                )
-                ->attachBody([
-                    'parentReference' => [
-                        'driveId' => $this->getDrive()['id'],
-                        'id' => $this->getFile($newPath)->getId(),
-                    ],
-                    'name' => $newFileName,
-                ])
-                ->execute()
-                ->getBody();
+            $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim($this->getDriveItemUrl($source) . '/copy', '/');
+            $builder = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\Copy\CopyRequestBuilder($url, $this->graph->getRequestAdapter());
+            $body = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\Copy\CopyPostRequestBody();
+            $parentRef = new \Microsoft\Graph\Generated\Models\ItemReference();
+            $parentRef->setDriveId($this->getDrive()->getId());
+            $parentRef->setId($this->getDriveItem($newPath)->getId());
+            $body->setParentReference($parentRef);
+            $body->setName($newFileName);
+            $builder->post($body)->wait();
 
         } catch (Exception|GuzzleException $e) {
             throw new Exception($e);
@@ -581,7 +553,7 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
     }
 
     /**
-     * @throws GraphException
+     * @throws Exception
      * @throws GuzzleException
      */
     private function getFileAttributes(string $path): FileAttributes
@@ -594,24 +566,20 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
             null,
             $file->getLastModifiedDateTime()->getTimestamp(),
             $file->getFile()->getMimeType(),
-            $file->getFile()->getProperties(),
+            $file->getFile()->getAdditionalData() ?? [],
         );
     }
 
     /**
      *
      * @throws GuzzleException
-     * @throws GraphException
+     * @throws Exception
      */
-    private function getDrive(): array
+    private function getDrive(): \Microsoft\Graph\Generated\Models\Drive
     {
-        return $this->graph
-            ->createRequest(
-                'GET',
-                str_replace('root', '', $this->getDriveRootUrl())
-            )
-            ->execute()
-            ->getBody();
+        $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim(str_replace('root', '', $this->getDriveRootUrl()), '/');
+        $builder = new \Microsoft\Graph\Generated\Drives\Item\DriveItemRequestBuilder($url, $this->graph->getRequestAdapter());
+        return $builder->get()->wait();
     }
 
     /**
@@ -630,39 +598,36 @@ class OneDriveAdapter extends OneDriveUtilityAdapter implements FilesystemAdapte
     }
 
     /**
-     * @throws GraphException
+     * @throws Exception
      * @throws GuzzleException
      */
-    public function getFile(string $path): File
+    public function getFile(string $path): DriveItem
     {
-        return $this->graph
-            ->createRequest('GET', $path)
-            ->setReturnType(File::class)
-            ->execute();
+        $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim($path, '/');
+        $builder = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\DriveItemItemRequestBuilder($url, $this->graph->getRequestAdapter());
+        return $builder->get()->wait();
     }
 
     /**
      * @throws GuzzleException
-     * @throws GraphException
+     * @throws Exception
      */
-    public function getDirectory(string $path): Directory
+    public function getDirectory(string $path): DriveItem
     {
-        return $this->graph
-            ->createRequest('GET', $path)
-            ->setReturnType(Directory::class)
-            ->execute();
+        $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim($path, '/');
+        $builder = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\DriveItemItemRequestBuilder($url, $this->graph->getRequestAdapter());
+        return $builder->get()->wait();
     }
 
     /**
      * @throws GuzzleException
-     * @throws GraphException
+     * @throws Exception
      */
     public function getDriveItem(string $path): DriveItem
     {
-        return $this->graph
-            ->createRequest('GET', $path)
-            ->setReturnType(DriveItem::class)
-            ->execute();
+        $url = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/') . '/' . ltrim($path, '/');
+        $builder = new \Microsoft\Graph\Generated\Drives\Item\Items\Item\DriveItemItemRequestBuilder($url, $this->graph->getRequestAdapter());
+        return $builder->get()->wait();
     }
 
     public function setDrive(string $drive)
